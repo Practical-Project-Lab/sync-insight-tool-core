@@ -85,7 +85,7 @@ flowchart LR
   - `main` push, 수동 실행(Actions → CI/CD → Run workflow): 통과하면 배포한다.
 - 서버: `gradbot-micro-2` (오라클 도쿄, E2.1.Micro 1GB, Ubuntu 24.04). Backend도 같은 서버에 따로 배포된다.
 - 서버 스크립트: [`deploy/deploy.sh`](deploy/deploy.sh)
-  - 처음 실행하면 uv, Python 3.11(Ubuntu 기본은 3.12), `syncinsight` 서비스 계정, systemd 서비스를 설치한다. 다음부터는 이미 된 단계를 건너뛴다.
+  - 처음 실행하면 2GB 스왑(`/swapfile`), uv, Python 3.11(Ubuntu 기본은 3.12), `syncinsight` 서비스 계정, systemd 서비스를 설치한다. 다음부터는 이미 된 단계를 건너뛴다.
   - `/opt/sync-insight/core/releases/<시각>-<커밋>`에 새 venv를 만들고(`poetry.lock`에서 뽑은 해시 고정 `requirements.txt`, dev 제외) `/opt/sync-insight/core/current` 링크를 바꾼 뒤 재시작한다. 최근 릴리스 3개만 남긴다.
   - 헬스체크: `POST /tools/sample-chatbot/messages`가 `reply`를 돌려줘야 성공이다.
 - Core는 서버의 `127.0.0.1:8010`에만 열린다. 외부에서 직접 부를 수 없다 (가이드 5.5: Frontend가 Core를 직접 호출하지 않는다).

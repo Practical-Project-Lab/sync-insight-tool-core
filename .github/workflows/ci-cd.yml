@@ -64,7 +64,7 @@ jobs:
         env:
           DEPLOY_TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
         run: |
-          SSH="ssh -i $HOME/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 $DEPLOY_TARGET"
+          SSH="ssh -i $HOME/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=10 $DEPLOY_TARGET"
           # 릴리스를 서버 임시 폴더에 풀고 deploy.sh를 root로 실행한다. 임시 폴더는 성공·실패와 상관없이 지운다.
           $SSH "set -e; d=\$(mktemp -d); trap 'rm -rf \$d' EXIT; tar xzf - -C \$d; sudo bash \$d/deploy/deploy.sh \$d ${GITHUB_SHA::7}" < release.tgz
       - name: SSH 키 삭제
