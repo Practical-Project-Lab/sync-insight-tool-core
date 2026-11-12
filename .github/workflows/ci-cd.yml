@@ -1,0 +1,72 @@
+name: CI/CD
+
+# PR: 테스트만 한다.
+# main push / 수동 실행: 테스트를 통과하면 gradbot-micro-2 서버에 SSH로 배포한다.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Python 3.11 · Poetry)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Poetry 설치
+        run: pip install 'poetry==2.1.1' 'poetry-plugin-export==1.9.0'
+      - name: poetry install
+        run: poetry install --extras dev
+      - name: pytest
+        run: poetry run pytest -q
+      - name: 배포용 requirements.txt (poetry.lock 고정 버전, dev 제외)
+        run: poetry export --format requirements.txt --output requirements.txt
+      - name: 릴리스 묶기
+        run: |
+          mkdir -p dist
+          tar czf dist/release.tgz --exclude '__pycache__' app pyproject.toml poetry.lock requirements.txt deploy
+      - uses: actions/upload-artifact@v7
+        with:
+          name: core
+          path: dist/release.tgz
+          retention-days: 7
+
+  deploy:
+    name: Deploy to gradbot-micro-2
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: core
+      - name: SSH 설정
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: 서버에 올리고 배포
+        env:
+          DEPLOY_TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+        run: |
+          SSH="ssh -i $HOME/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 $DEPLOY_TARGET"
+          # 릴리스를 서버 임시 폴더에 풀고 deploy.sh를 root로 실행한다. 임시 폴더는 성공·실패와 상관없이 지운다.
+          $SSH "set -e; d=\$(mktemp -d); trap 'rm -rf \$d' EXIT; tar xzf - -C \$d; sudo bash \$d/deploy/deploy.sh \$d ${GITHUB_SHA::7}" < release.tgz
+      - name: SSH 키 삭제
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

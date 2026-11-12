@@ -1,0 +1,12 @@
+# 가이드 4.3 제출 금지 파일
+.venv/
+__pycache__/
+.pytest_cache/
+dist/
+requirements.txt
+*.log
+.env
+.env.*
+.DS_Store
+.idea/
+.vscode/

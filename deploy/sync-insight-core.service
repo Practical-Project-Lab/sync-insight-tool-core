@@ -1,0 +1,22 @@
+[Unit]
+Description=Sync Insight Core (FastAPI, :8010)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=syncinsight
+Group=syncinsight
+WorkingDirectory=/opt/sync-insight/core/current
+# 로컬 전용: 같은 서버의 Backend만 Core를 호출한다 (가이드 5.5)
+ExecStart=/opt/sync-insight/core/current/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8010
+# 비밀값·덮어쓸 값은 서버의 이 파일에만 둔다 (저장소 커밋 금지)
+EnvironmentFile=-/etc/sync-insight/core.env
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
