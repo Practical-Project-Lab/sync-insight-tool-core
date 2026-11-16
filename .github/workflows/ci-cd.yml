@@ -1,10 +1,10 @@
 name: CI/CD
 
-# PR: 테스트만 한다.
-# main push / 수동 실행: 테스트를 통과하면 gradbot-micro-2 서버에 SSH로 배포한다.
+# PR, main push: 테스트만 한다.
+# release push / release에서 수동 실행: 테스트를 통과하면 gradbot-micro-2 서버에 SSH로 배포한다.
 on:
   push:
-    branches: [main]
+    branches: [main, release]
   pull_request:
   workflow_dispatch:
 
@@ -41,7 +41,7 @@ jobs:
   deploy:
     name: Deploy to gradbot-micro-2
     needs: test
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/release'
     runs-on: ubuntu-latest
     environment: production
     concurrency:
