@@ -1,0 +1,589 @@
+openapi: 3.1.0
+info:
+  title: Agent History RAG API
+  version: 1.2.0-draft
+  description: |
+    Retrieval over coding-agent transcripts (Claude Code, Codex, ...).
+    Unit of retrieval = **episode**: one real user request and everything the agent did until the next request.
+    Input: natural-language request (+ category, auto-assigned if absent).
+    Output per episode: project path, timestamps, hierarchical agent messages (L1 summary / L2 code / L3 raw tool calls incl. MCP),
+    turn counts, modification history (attempts included), category, AST location of modified code.
+    L2/L3 are large: request them with `detail`, or expand one episode later via GET /v1/episodes/{episode_id}.
+    v1.1: GET /v1/episodes (list by project / period), filters.episode_ids / exclude_ids, Episode.source.agent / model,
+    L1.final_reply, L1.request in full, L3 inputs keep their object shape, GET /v1/sessions/{session_id}.
+    v1.2: POST /v1/answer (verified answer from the decision store, answer v10), dense retrieval (bge-m3) fused into
+    /v1/search (`retriever`), `caller` field for the query log.
+servers:
+  - url: http://localhost:8765
+paths:
+  /v1/search:
+    post:
+      operationId: search
+      summary: Natural-language search over episodes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SearchRequest' }
+      responses:
+        '200':
+          description: Ranked episodes
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SearchResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/answer:
+    post:
+      operationId: answer
+      summary: 'Verified answer from the decision store: "what did we decide about X, and why"'
+      description: |
+        hybrid retrieval over decisions (BM25 + bge-m3 + bge-reranker-v2-m3) -> answerer (picks up to 3 candidates and
+        quotes them) -> evidence check -> verifier. Fails closed: status not_found / partial_only with answer null.
+        A decision the verifier marks as answering only part of the question is never the answer; it is listed in
+        partial_candidates. Needs --decisions-db and the LLM (503 INDEX_UNAVAILABLE otherwise).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnswerRequest' }
+      responses:
+        '200':
+          description: Answer (or a closed not_found / partial_only)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnswerResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/episodes:
+    get:
+      operationId: listEpisodes
+      summary: Enumerate episodes of a project / period in time order (offline handoff reads the whole history)
+      parameters:
+        - { name: project_path, in: query, schema: { type: string }, description: Prefix match on the episode's working directory }
+        - { name: repo_id, in: query, schema: { type: string } }
+        - { name: agent, in: query, schema: { type: string }, description: 'claude-code | codex | omp | ...' }
+        - { name: time_from, in: query, schema: { type: string, format: date-time } }
+        - { name: time_to, in: query, schema: { type: string, format: date-time }, description: 'Exclusive upper bound on time.start (reproducible "history up to T" views)' }
+        - name: detail
+          in: query
+          schema: { type: array, items: { $ref: '#/components/schemas/DetailLevel' } }
+          style: form
+          explode: false
+        - { name: l3_limit, in: query, schema: { type: integer, minimum: 1 }, description: Max tool calls per episode when L3 is requested. Omit for all tool calls }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+        - { name: cursor, in: query, schema: { type: string }, description: Opaque cursor from a previous response }
+      responses:
+        '200':
+          description: Episodes ordered by time.start ascending
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EpisodeList' }
+        '400': { $ref: '#/components/responses/Error' }
+  /v1/sessions/{session_id}:
+    get:
+      operationId: getSession
+      summary: Session-level metadata (agent, compactions, model changes, episode count)
+      parameters:
+        - { name: session_id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/episodes/{episode_id}:
+    get:
+      operationId: getEpisode
+      summary: Fetch one episode at the requested detail levels (lazy expansion of L2/L3)
+      parameters:
+        - { name: episode_id, in: path, required: true, schema: { type: string }, example: 'ea3890fe-45dd-42fd-95cd-6e6f4b118ec3#1' }
+        - name: detail
+          in: query
+          schema: { type: array, items: { $ref: '#/components/schemas/DetailLevel' } }
+          style: form
+          explode: false
+          example: [L1, L2, L3]
+        - { name: l3_offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: l3_limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 50 } }
+      responses:
+        '200':
+          description: Episode
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Episode' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/classify:
+    post:
+      operationId: classify
+      summary: Category only (the same classifier /v1/search uses for auto category)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties: { query: { type: string } }
+      responses:
+        '200':
+          description: Category
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CategoryAssignment' }
+  /v1/document_pack:
+    post:
+      operationId: documentPack
+      summary: 'Handoff-document material per section of the team template T3 (docs/DOCUMENT.md)'
+      description: |
+        Episodes: episode_ids, else the top max_items search hits for the feature (inside scope / files); the earliest is
+        the work itself, later ones are follow-ups. Decisions of those sessions + decisions strongly linked to the changed
+        files are sorted into sections by the LLM. Source code is not included. render=true adds prompt_block (the text
+        that replaces the I2 memo in the T3 prompt); generate=true writes the document (cond IR | I0).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DocumentPackRequest' }
+      responses:
+        '200':
+          description: Document pack (and the document when generate=true)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocumentPackResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/categories:
+    get:
+      operationId: listCategories
+      summary: The fixed category list (shared by queries and episodes)
+      responses:
+        '200':
+          description: Categories
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [code, label]
+                  properties: { code: { $ref: '#/components/schemas/CategoryCode' }, label: { type: string } }
+components:
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    CategoryCode:
+      type: string
+      enum: [feature, bugfix, refactor, test, config, docs, research, review, ops]
+      description: |
+        feature=기능 구현, bugfix=버그 수정, refactor=리팩터링, test=테스트, config=설정·환경,
+        docs=문서, research=조사·분석, review=리뷰·PR, ops=배포·운영
+    DetailLevel:
+      type: string
+      enum: [L1, L2, L3]
+      description: L1 = summary + linked decisions, L2 = code changes (diff/snippet), L3 = raw tool calls (tool_use/tool_result, incl. mcp__*)
+    SearchRequest:
+      type: object
+      required: [query]
+      properties:
+        query: { type: string, description: 'Natural-language request, e.g. "monodreams에서 충돌 판정 고친 작업 가져와줘"' }
+        category:
+          description: Omit (or null) to auto-assign. When given, it is used as-is (source=user).
+          oneOf: [ { $ref: '#/components/schemas/CategoryCode' }, { type: 'null' } ]
+        category_mode:
+          type: string
+          enum: [filter, boost, ignore]
+          default: boost
+          description: How the (auto or given) category affects ranking. filter = only that category; boost = rank up.
+        filters:
+          type: object
+          properties:
+            project_path: { type: string, description: Prefix match on the episode's working directory }
+            repo_id: { type: string }
+            time_from: { type: string, format: date-time }
+            time_to: { type: string, format: date-time }
+            files: { type: array, items: { type: string }, description: Episode modified any of these (suffix match) }
+            tools: { type: array, items: { type: string }, description: 'Episode used any of these tools, e.g. "mcp__exa__web_search_exa"' }
+            agents: { type: array, items: { type: string }, description: 'Episode recorded by any of these agents (claude-code, codex, omp, ...)' }
+            episode_ids: { type: array, items: { type: string }, maxItems: 1000, description: Rank only inside these episodes }
+            exclude_ids: { type: array, items: { type: string }, maxItems: 1000, description: Never return these episodes (e.g. already seen) }
+        detail:
+          type: array
+          items: { $ref: '#/components/schemas/DetailLevel' }
+          default: [L1]
+        l3_limit: { type: integer, minimum: 0, maximum: 200, default: 20, description: Max tool calls per episode when L3 is requested }
+        limit: { type: integer, minimum: 1, maximum: 50, default: 5 }
+        cursor: { type: [string, 'null'], description: Opaque pagination cursor from a previous response }
+        as_of: { type: [string, 'null'], format: date-time, description: Point-in-time view (only data ingested before this instant) }
+        retriever:
+          type: string
+          enum: [hybrid, bm25]
+          default: hybrid
+          description: hybrid = BM25 and bge-m3 dense top-50 fused by RRF (BM25 only when the server has no dense index)
+        caller: { type: string, description: 'Who is asking (e.g. "main-agent", "process-agent"); only written to the query log' }
+    SearchResponse:
+      type: object
+      required: [api_version, request_id, query, results, index]
+      properties:
+        api_version: { type: string, example: '1.0' }
+        request_id: { type: string }
+        query:
+          type: object
+          required: [text, category]
+          properties:
+            text: { type: string }
+            category:
+              description: null only when category_mode=ignore (no classification is run)
+              oneOf: [ { $ref: '#/components/schemas/CategoryAssignment' }, { type: 'null' } ]
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/SearchHit' }
+        next_cursor: { type: [string, 'null'] }
+        index:
+          type: object
+          description: Freshness of what was searched
+          properties:
+            episodes: { type: integer }
+            ingested_upto: { type: string, format: date-time }
+            retriever: { type: string, example: 'bm25' }
+        warnings:
+          type: array
+          description: Non-fatal problems, e.g. CLASSIFIER_FAILED in boost mode (the search ran without a category)
+          items:
+            type: object
+            required: [code, message]
+            properties: { code: { type: string }, message: { type: string } }
+        usage:
+          type: object
+          properties:
+            latency_ms: { type: integer }
+            llm_cost_usd: { type: number }
+    SearchHit:
+      type: object
+      required: [rank, score, episode]
+      properties:
+        rank: { type: integer }
+        score: { type: number }
+        matched_on: { type: array, items: { type: string }, description: 'Which fields matched, e.g. ["L1.summary","modifications.file"]' }
+        episode: { $ref: '#/components/schemas/Episode' }
+    AnswerRequest:
+      type: object
+      required: [query]
+      properties:
+        query: { type: string, description: 'What the caller needs to know, e.g. "DB 마이그레이션 도구는 무엇으로 하기로 했나?"' }
+        purpose: { type: string, description: 'What the caller is doing right now; appended to the query as context' }
+        scope: { type: string, description: 'Decision scope = repository name (e.g. "DataQ"); candidates outside it are dropped' }
+        repo_id: { type: string, description: 'owner/name; its last part is used as scope when scope is absent' }
+        k: { type: integer, minimum: 1, maximum: 10, default: 5, description: Candidates shown to the answerer }
+        caller: { type: string, description: Only written to the query log }
+        want:
+          type: object
+          description: 'template "doc_t3" adds document_pack for the answered decision''s episode'
+          properties:
+            template: { type: string, enum: [doc_t3] }
+            feature: { type: string, description: 'feature name for the pack (default: the query)' }
+            files: { type: array, items: { type: string } }
+            max_items: { type: integer, minimum: 1, maximum: 5 }
+    DocumentPackRequest:
+      type: object
+      required: [feature]
+      properties:
+        feature: { type: string, description: 'feature name, e.g. "충돌 감지·해결"' }
+        purpose: { type: string, description: handoff situation }
+        scope: { type: string }
+        files: { type: array, items: { type: string } }
+        episode_ids: { type: array, items: { type: string }, minItems: 1, maxItems: 10 }
+        max_items: { type: integer, minimum: 1, maximum: 5, default: 2 }
+        render: { type: boolean }
+        generate: { type: boolean }
+        cond: { type: string, enum: [IR, I0], default: IR }
+        caller: { type: string }
+    PackFact:
+      type: object
+      required: [text, kind, source, verified]
+      properties:
+        text: { type: string }
+        kind: { type: string, description: 'user_request | episode_summary | decision | design_intent | superseded | competing | code_location | change | check | failed_attempt | unverified_claim | no_check | no_test | interrupt | follow_up_report | follow_up_episode' }
+        source: { type: object, description: '{session, seq} | {file} | {decisions} | {}' }
+        ts: { type: [string, 'null'] }
+        verified: { type: boolean, description: 'false: LLM summary, competing decisions, unverified claims' }
+        stale: { type: boolean, description: 'true: replaced by a later decision, not the current behaviour' }
+    DocumentPack:
+      type: object
+      required: [template, feature, sections, missing_required, episodes]
+      properties:
+        template: { type: string, enum: [T3] }
+        feature: { type: string }
+        purpose: { type: string }
+        project_root: { type: string }
+        episodes: { type: array, items: { type: string } }
+        sections:
+          type: array
+          items:
+            type: object
+            required: [title, required, facts]
+            properties:
+              title: { type: string }
+              required: { type: boolean }
+              empty: { type: boolean }
+              facts: { type: array, items: { $ref: '#/components/schemas/PackFact' } }
+        missing_required: { type: array, items: { type: string }, description: 'required sections with no material -> "확인되지 않음"' }
+        notes: { type: array, items: { type: string } }
+    DocumentPackResponse:
+      type: object
+      required: [api_version, request_id, pack]
+      properties:
+        api_version: { type: string }
+        request_id: { type: string }
+        pack: { $ref: '#/components/schemas/DocumentPack' }
+        prompt_block: { type: string }
+        document: { type: string, description: 'generate=true: the Markdown document' }
+        source_used: { type: string, enum: [recorded_diffs], description: 'SOURCE is always the diffs recorded in the conversations' }
+        usage: { type: object }
+    Decision:
+      type: object
+      required: [id, text, decided_at, why, chain, evidence, conflicts]
+      properties:
+        id: { type: string }
+        text: { type: string }
+        scope: { type: [string, 'null'] }
+        status: { type: string, description: active | superseded | ... }
+        decided_at: { type: [string, 'null'], format: date-time }
+        why:
+          type: object
+          description: 'spec §4 line: <decision> — <reason>. 기각: <alternatives>'
+          properties:
+            reason: { type: [string, 'null'] }
+            reason_source: { type: [string, 'null'], enum: [recorded, backfilled, null] }
+            rejected:
+              type: array
+              items:
+                type: object
+                required: [text, source]
+                properties: { text: { type: string }, source: { type: string, enum: [recorded, backfilled, superseded] }, id: { type: string } }
+            spec_line: { type: string }
+        chain:
+          type: array
+          description: Replacement history, oldest first; the last item is this decision
+          items:
+            type: object
+            properties: { id: { type: string }, decided_at: { type: [string, 'null'] }, text: { type: string } }
+        evidence:
+          type: object
+          properties:
+            session_id: { type: [string, 'null'] }
+            msg_seq: { type: [integer, 'null'] }
+            quote: { type: [string, 'null'], description: Verbatim source message excerpt }
+            episode_id: { type: [string, 'null'], description: 'Episode that contains the decision (GET /v1/episodes/{id} for the work around it)' }
+        conflicts:
+          type: array
+          description: 'Open conflicts: other active decisions that give a different answer to the same question, not settled by a supersede link yet. Empty when none.'
+          items:
+            type: object
+            required: [with, topic]
+            properties:
+              with: { type: string, description: 'the other decision id, e.g. D-120' }
+              topic: { type: [string, 'null'], description: 'what the two disagree on' }
+              issue: { type: integer, description: 'conflict issue id' }
+              since: { type: [string, 'null'], description: 'when the conflict was found' }
+    AnswerResponse:
+      type: object
+      required: [api_version, request_id, query, status, answer, alternatives, partial_candidates, candidates]
+      properties:
+        api_version: { type: string }
+        request_id: { type: string }
+        query:
+          type: object
+          properties: { text: { type: string }, purpose: { type: [string, 'null'] }, scope: { type: [string, 'null'] } }
+        status:
+          type: string
+          enum: [found, multiple, not_found, partial_only]
+          description: 'multiple = several decisions answer (other projects / periods / sides); partial_only = only partial matches, see partial_candidates'
+        answer: { oneOf: [ { $ref: '#/components/schemas/Decision' }, { type: 'null' } ] }
+        alternatives: { type: array, items: { $ref: '#/components/schemas/Decision' } }
+        partial_candidates:
+          type: array
+          description: Decisions that answer only part of the question. Not answers; use with care.
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/Decision' }
+              - type: object
+                properties: { asked: { type: [string, 'null'] }, gives: { type: [string, 'null'] }, note: { type: [string, 'null'] } }
+        candidates:
+          type: array
+          description: Retrieval candidates shown to the answerer and what happened to each
+          items:
+            type: object
+            required: [rank, id, outcome]
+            properties:
+              rank: { type: integer }
+              id: { type: string }
+              status: { type: string }
+              decided_at: { type: [string, 'null'] }
+              scope: { type: [string, 'null'] }
+              text: { type: string }
+              outcome: { type: string, enum: [selected, alternative, partial, rejected_by_verifier, evidence_failed, not_selected] }
+        trace: { type: array, items: { type: string } }
+        retriever: { type: string }
+        usage:
+          type: object
+          properties: { latency_ms: { type: integer }, llm_cost_usd: { type: number } }
+    CategoryAssignment:
+      type: object
+      required: [code, label, source]
+      properties:
+        code: { $ref: '#/components/schemas/CategoryCode' }
+        label: { type: string }
+        source: { type: string, enum: [auto, user, llm] }
+        confidence: { type: [number, 'null'], minimum: 0, maximum: 1 }
+        alternatives: { type: array, items: { $ref: '#/components/schemas/CategoryCode' } }
+    Episode:
+      type: object
+      required: [episode_id, session_id, project, time, turns, category, modifications]
+      properties:
+        episode_id: { type: string, description: '<session_id>#<n>' }
+        session_id: { type: string }
+        project:                                     # output 1
+          type: object
+          properties:
+            path: { type: [string, 'null'], description: Working directory (cwd) the agent ran in }
+            repo_id: { type: [string, 'null'] }
+        time:                                        # output 2
+          type: object
+          properties:
+            start: { type: string, format: date-time }
+            end: { type: string, format: date-time }
+        messages:                                    # output 3 (levels present only if requested)
+          type: object
+          properties:
+            L1:
+              type: object
+              properties:
+                request: { type: string, description: The user request that opened the episode (full text unless request_truncated) }
+                request_truncated: { type: boolean }
+                final_reply: { type: string, description: 'Last agent text reply of the episode (its end if long: final_reply_truncated)' }
+                final_reply_truncated: { type: boolean }
+                steering: { type: boolean, description: 'omp: the episode was opened by input injected while the agent was working' }
+                summary: { type: [string, 'null'], description: LLM summary (null if not summarized) }
+                decisions:
+                  type: array
+                  description: Decisions extracted in this episode's time range (v0.6 decision store), with supersede status
+                  items:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      text: { type: string }
+                      status: { type: string, enum: [active, pending, superseded] }
+                      superseded_by: { type: [string, 'null'] }
+                      quote: { type: string }
+            L2:
+              type: array
+              items:
+                type: object
+                properties:
+                  file: { type: string }
+                  language: { type: [string, 'null'] }
+                  op: { type: string, enum: [edit, write] }
+                  diff: { type: [string, 'null'], description: Unified diff hunks }
+                  snippet: { type: [string, 'null'] }
+            L3:
+              type: object
+              properties:
+                total: { type: integer }
+                offset: { type: integer }
+                items:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      seq: { type: integer }
+                      ts: { type: string, format: date-time }
+                      tool: { type: string }
+                      is_mcp: { type: boolean }
+                      input: { description: 'tool_use input as recorded (same object shape); string values longer than 2,000 chars are cut' }
+                      input_truncated: { type: boolean }
+                      input_truncated_fields: { type: array, items: { type: string }, description: 'Dotted paths of the cut values, e.g. ["content"], ["edits[0].new_string"]' }
+                      result:
+                        type: object
+                        properties:
+                          is_error: { type: boolean }
+                          content: { type: string }
+                          truncated: { type: boolean }
+        turns:                                       # output 4
+          type: object
+          properties:
+            user: { type: integer }
+            assistant: { type: integer }
+            tool_calls: { type: integer }
+            interrupts: { type: integer }
+            msg_seq_range: { type: array, items: { type: integer }, minItems: 2, maxItems: 2 }
+        modifications:                               # output 6 (attempts included)
+          type: array
+          items:
+            type: object
+            required: [seq, ts, kind, outcome]
+            properties:
+              seq: { type: integer }
+              ts: { type: string, format: date-time }
+              kind: { type: string, enum: [edit, write, plan_edit, check] }
+              file: { type: string }
+              command: { type: string, description: For kind=check (build/test/lint run) }
+              attempt: { type: integer, description: n-th modification of this file within the episode }
+              outcome: { type: string, enum: [applied, error, user_modified, passed, failed] }
+              error: { type: string }
+        category:                                    # output 7 (null until the episode is classified)
+          oneOf: [ { $ref: '#/components/schemas/CategoryAssignment' }, { type: 'null' } ]
+        source:
+          type: object
+          properties:
+            agent: { type: string, description: 'Harness that recorded the transcript: claude-code | codex | omp | ... (tool names differ: Bash / bash / shell)' }
+            model: { type: [string, 'null'], description: Model that produced most assistant turns of the episode }
+            transcript_path: { type: string }
+            compactions: { type: array, items: { type: string, format: date-time }, description: Context compactions inside this episode }
+    EpisodeList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Episode' } }
+        next_cursor: { type: [string, 'null'] }
+        total: { type: integer, description: Episodes matching the filters }
+    Session:
+      type: object
+      required: [session_id, agent, episodes]
+      properties:
+        session_id: { type: string }
+        agent: { type: string }
+        repo_id: { type: [string, 'null'] }
+        transcript_path: { type: string }
+        time:
+          type: object
+          properties:
+            start: { type: [string, 'null'], format: date-time }
+            end: { type: [string, 'null'], format: date-time }
+        episodes: { type: integer }
+        compactions: { type: array, items: { type: [string, 'null'], format: date-time } }
+        model_changes:
+          type: array
+          items:
+            type: object
+            properties: { ts: { type: [string, 'null'], format: date-time }, model: { type: [string, 'null'] } }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, enum: [INVALID_ARGUMENT, NOT_FOUND, BUDGET_EXCEEDED, INDEX_UNAVAILABLE, CLASSIFIER_FAILED, INTERNAL] }
+            message: { type: string }
+            retryable: { type: boolean }

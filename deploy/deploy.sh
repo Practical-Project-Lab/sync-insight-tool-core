@@ -13,7 +13,7 @@ flock 9
 STAGE=$(realpath "$1")
 RELEASE_SHA=${2:-manual}
 BASE=/opt/sync-insight/core
-APP_USER=syncinsight
+APP_USER=syncinsight-core
 UNIT=sync-insight-core.service
 KEEP_RELEASES=3
 PYTHON_VERSION=3.11
@@ -39,18 +39,25 @@ ensure_swap() {
 
 setup_server() {
   ensure_swap
-  if ! command -v curl >/dev/null; then
+  if ! command -v curl >/dev/null || ! command -v openssl >/dev/null; then
     apt-get -o DPkg::Lock::Timeout=300 update -q
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -q --no-install-recommends curl ca-certificates
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -q --no-install-recommends curl ca-certificates openssl
   fi
   if ! command -v uv >/dev/null; then
     log "uv 설치"
     curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
   fi
-  # Backend 저장소의 deploy.sh도 같은 계정을 쓴다
-  id "$APP_USER" >/dev/null 2>&1 || useradd --system --home-dir /opt/sync-insight --shell /usr/sbin/nologin "$APP_USER"
+  id "$APP_USER" >/dev/null 2>&1 || useradd --system --home-dir /var/lib/sync-insight-agentmem --shell /usr/sbin/nologin "$APP_USER"
+  install -d -m 700 -o "$APP_USER" -g "$APP_USER" /var/lib/sync-insight-agentmem
+  # DB and credentials live outside individual releases.
   install -d -m 755 /opt/sync-insight "$BASE" "$BASE/releases" "$UV_PYTHON_INSTALL_DIR" "$UV_CACHE_DIR"
   install -d -m 750 /etc/sync-insight
+  if [[ ! -s /etc/sync-insight/core-token ]]; then
+    local credential
+    credential=$(mktemp /etc/sync-insight/.core-token.XXXXXX)
+    openssl rand -hex 32 > "$credential"
+    mv -T "$credential" /etc/sync-insight/core-token
+  fi
   # Ubuntu 24.04 기본 python3는 3.12라서 가이드 기준(3.11.x)을 uv로 따로 둔다
   uv python install --quiet "$PYTHON_VERSION"
   install -m 644 "$STAGE/deploy/$UNIT" /etc/systemd/system/
@@ -60,9 +67,8 @@ setup_server() {
 
 health_check() {
   local deadline=$((SECONDS + 120)) body
-  until body=$(curl -fsS -X POST http://127.0.0.1:8010/tools/sample-chatbot/messages \
-      -H 'Content-Type: application/json' -d '{"message":"배포 헬스체크"}' 2>/dev/null) \
-      && grep -q '"reply"' <<<"$body"; do
+  until body=$(curl --max-time 2 -fsS http://127.0.0.1:810/health 2>/dev/null) \
+      && grep -q '"status":"UP"' <<<"$body"; do
     ((SECONDS < deadline)) || { log "헬스체크 실패: ${body:-응답 없음}"; return 1; }
     sleep 3
   done

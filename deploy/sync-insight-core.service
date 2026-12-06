@@ -1,14 +1,22 @@
 [Unit]
-Description=Sync Insight Core (FastAPI, :8010)
+Description=Sync Insight Agent Memory Core (FastAPI, :810)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=syncinsight
-Group=syncinsight
+User=syncinsight-core
+Group=syncinsight-core
 WorkingDirectory=/opt/sync-insight/core/current
 # 로컬 전용: 같은 서버의 Backend만 Core를 호출한다 (가이드 5.5)
-ExecStart=/opt/sync-insight/core/current/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8010
+# 1024 미만 포트: 재시작 중에도 일반 계정이 이 포트를 먼저 열어 Spring의 내부 토큰을 받을 수 없다
+ExecStart=/opt/sync-insight/core/current/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 810
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+StateDirectory=sync-insight-agentmem
+StateDirectoryMode=0700
+Environment=AGENTMEM_DATA_DIR=/var/lib/sync-insight-agentmem
+LoadCredential=core_token:/etc/sync-insight/core-token
+Environment=CORE_TOKEN_FILE=%d/core_token
 # 비밀값·덮어쓸 값은 서버의 이 파일에만 둔다 (저장소 커밋 금지)
 EnvironmentFile=-/etc/sync-insight/core.env
 Restart=on-failure

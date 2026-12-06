@@ -1,9 +1,10 @@
 [project]
-name = "syncinsight-tool-sample-chatbot-core"
+name = "syncinsight-tool-agentmem-core"
 version = "1.0.0"
-description = "Sync Insight chatbot tool SR sample — Core module"
+description = "Sync Insight agent memory tool — FastAPI Core"
 requires-python = ">=3.11,<3.12"
 dependencies = [
+  "anthropic>=2.8,<3",
   "fastapi>=0.115.0",
   "pydantic>=2.10.0",
   "uvicorn>=0.34.0",
@@ -11,6 +12,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+  "httpx>=0.28,<1",
   "pytest>=8.0.0",
 ]
 
